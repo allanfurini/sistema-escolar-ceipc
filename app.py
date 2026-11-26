@@ -10,7 +10,7 @@ from functools import wraps
 
 from flask import (
     Flask, render_template, request, redirect, url_for, flash, session,
-    g, send_file, abort
+    g, send_file, abort, has_app_context
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 
@@ -39,9 +39,22 @@ DEFAULT_SETTINGS = {
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_NAME, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000")
+    if has_app_context():
+        g.setdefault("_db_connections", []).append(conn)
     return conn
+
+
+@app.teardown_appcontext
+def close_db_connections(error=None):
+    # Closing also rolls back any unfinished transaction, including failed requests.
+    for conn in reversed(g.pop("_db_connections", [])):
+        try:
+            conn.close()
+        except sqlite3.Error:
+            app.logger.exception("Falha ao fechar conexão SQLite")
 
 
 def table_columns(cursor, table_name):
@@ -423,6 +436,7 @@ def init_db():
 
 
 def log_action(action, table_name=None, record_id=None, details=None):
+    conn = None
     try:
         conn = get_connection()
         user_id = session.get("user_id")
@@ -435,9 +449,11 @@ def log_action(action, table_name=None, record_id=None, details=None):
             (user_id, username, action, table_name, record_id, details)
         )
         conn.commit()
-        conn.close()
     except Exception:
-        pass
+        app.logger.exception("Falha ao gravar registro de auditoria")
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def get_school_settings(conn=None):
@@ -1253,57 +1269,70 @@ def diario():
     aluno_id = request.values.get("aluno_id", "").strip()
 
     if request.method == "POST" and turma_id and aluno_id:
-        disciplinas_da_turma = conn.execute(
-            """
-            SELECT disciplinas.*
-            FROM turma_disciplinas
-            INNER JOIN disciplinas ON disciplinas.id = turma_disciplinas.disciplina_id
-            WHERE turma_disciplinas.turma_id = ?
-            ORDER BY disciplinas.nome ASC
-            """,
-            (turma_id,),
-        ).fetchall()
+        try:
+            # Acquire the write reservation before reading or updating diary rows.
+            conn.execute("BEGIN IMMEDIATE")
+            disciplinas_da_turma = conn.execute(
+                """
+                SELECT disciplinas.*
+                FROM turma_disciplinas
+                INNER JOIN disciplinas ON disciplinas.id = turma_disciplinas.disciplina_id
+                WHERE turma_disciplinas.turma_id = ?
+                ORDER BY disciplinas.nome ASC
+                """,
+                (turma_id,),
+            ).fetchall()
 
-        campos = [
-            "b1_n1", "b1_n2", "b1_n3", "b1_n4", "b1_faltas",
-            "b2_n1", "b2_n2", "b2_n3", "b2_n4", "b2_faltas",
-            "b3_n1", "b3_n2", "b3_n3", "b3_n4", "b3_faltas",
-            "b4_n1", "b4_n2", "b4_n3", "b4_n4", "b4_faltas",
-        ]
+            campos = [
+                "b1_n1", "b1_n2", "b1_n3", "b1_n4", "b1_faltas",
+                "b2_n1", "b2_n2", "b2_n3", "b2_n4", "b2_faltas",
+                "b3_n1", "b3_n2", "b3_n3", "b3_n4", "b3_faltas",
+                "b4_n1", "b4_n2", "b4_n3", "b4_n4", "b4_faltas",
+            ]
 
-        for disciplina in disciplinas_da_turma:
-            disciplina_id = disciplina["id"]
-            existe = conn.execute(
-                "SELECT id FROM boletim_itens WHERE aluno_id = ? AND turma_id = ? AND disciplina_id = ?",
-                (aluno_id, turma_id, disciplina_id),
-            ).fetchone()
+            for disciplina in disciplinas_da_turma:
+                disciplina_id = disciplina["id"]
+                existe = conn.execute(
+                    "SELECT id FROM boletim_itens WHERE aluno_id = ? AND turma_id = ? AND disciplina_id = ?",
+                    (aluno_id, turma_id, disciplina_id),
+                ).fetchone()
 
-            valores = {}
-            for campo in campos:
-                bruto = request.form.get(f"{disciplina_id}_{campo}", "").strip()
-                if bruto == "":
-                    valores[campo] = None
+                valores = {}
+                for campo in campos:
+                    bruto = request.form.get(f"{disciplina_id}_{campo}", "").strip()
+                    if bruto == "":
+                        valores[campo] = None
+                    else:
+                        valores[campo] = int(bruto) if "faltas" in campo else float(bruto.replace(",", "."))
+
+                if existe:
+                    set_clause = ", ".join([f"{campo} = ?" for campo in campos])
+                    parametros = [valores[campo] for campo in campos] + [existe["id"]]
+                    conn.execute(f"UPDATE boletim_itens SET {set_clause} WHERE id = ?", parametros)
                 else:
-                    valores[campo] = int(bruto) if "faltas" in campo else float(bruto)
+                    colunas = ", ".join(["aluno_id", "turma_id", "disciplina_id"] + campos)
+                    placeholders = ", ".join(["?" for _ in range(3 + len(campos))])
+                    parametros = [aluno_id, turma_id, disciplina_id] + [valores[campo] for campo in campos]
+                    conn.execute(
+                        f"INSERT INTO boletim_itens ({colunas}) VALUES ({placeholders})",
+                        parametros,
+                    )
 
-            if existe:
-                set_clause = ", ".join([f"{campo} = ?" for campo in campos])
-                parametros = [valores[campo] for campo in campos] + [existe["id"]]
-                conn.execute(f"UPDATE boletim_itens SET {set_clause} WHERE id = ?", parametros)
+            conn.commit()
+        except (sqlite3.OperationalError, ValueError) as exc:
+            conn.rollback()
+            if isinstance(exc, sqlite3.OperationalError):
+                if not any(word in str(exc).lower() for word in ("locked", "busy")):
+                    raise
+                app.logger.warning("Diário ocupado; nenhuma alteração gravada")
+                flash("Banco de dados temporariamente ocupado. Nenhuma alteração foi salva. Os valores digitados foram mantidos; tente salvar novamente.")
             else:
-                colunas = ", ".join(["aluno_id", "turma_id", "disciplina_id"] + campos)
-                placeholders = ", ".join(["?" for _ in range(3 + len(campos))])
-                parametros = [aluno_id, turma_id, disciplina_id] + [valores[campo] for campo in campos]
-                conn.execute(
-                    f"INSERT INTO boletim_itens ({colunas}) VALUES ({placeholders})",
-                    parametros,
-                )
-
-        conn.commit()
-        log_action("SALVAR_DIARIO", "boletim_itens", int(aluno_id), f"Diário salvo do aluno {aluno_id}")
-        flash("Diário do aluno salvo com sucesso.")
-        conn.close()
-        return redirect(url_for("diario", turma_id=turma_id, aluno_id=aluno_id))
+                flash("Existe um valor inválido no diário. Nenhuma alteração foi salva; confira os campos e tente novamente.")
+        else:
+            conn.close()
+            log_action("SALVAR_DIARIO", "boletim_itens", int(aluno_id), f"Diário salvo do aluno {aluno_id}")
+            flash("Diário do aluno salvo com sucesso.")
+            return redirect(url_for("diario", turma_id=turma_id, aluno_id=aluno_id))
 
     turmas = conn.execute(
         "SELECT * FROM turmas WHERE ativa = 1 ORDER BY ano_letivo DESC, serie ASC, nome ASC"
@@ -1344,6 +1373,18 @@ def diario():
                 "SELECT * FROM boletim_itens WHERE aluno_id = ? AND turma_id = ? AND disciplina_id = ?",
                 (aluno_id, turma_id, disciplina["id"]),
             ).fetchone()
+            if request.method == "POST":
+                draft = dict(item) if item else {}
+                for bimestre in range(1, 5):
+                    for suffix in ("n1", "n2", "n3", "n4", "faltas"):
+                        campo = f"b{bimestre}_{suffix}"
+                        bruto = request.form.get(f"{disciplina['id']}_{campo}", "").strip()
+                        try:
+                            draft[campo] = (int(bruto) if suffix == "faltas" else float(bruto.replace(",", "."))) if bruto else None
+                        except ValueError:
+                            # Invalid number inputs are blanked; other valid entries remain.
+                            draft[campo] = None
+                item = draft
             disciplinas_linhas.append({"disciplina": disciplina, "item": item})
 
     conn.close()
