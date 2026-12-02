@@ -294,6 +294,27 @@ def init_db():
     """)
 
     cursor.execute("""
+    CREATE TABLE IF NOT EXISTS historico_periodo_notas (
+        aluno_id INTEGER NOT NULL,
+        turma_id INTEGER NOT NULL,
+        disciplina_id INTEGER NOT NULL,
+        b1 REAL, b2 REAL, b3 REAL, b4 REAL,
+        updated_by TEXT,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (aluno_id, turma_id, disciplina_id)
+    )
+    """)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS historico_periodo_total (
+        aluno_id INTEGER NOT NULL,
+        turma_id INTEGER NOT NULL,
+        carga_horaria TEXT,
+        updated_by TEXT,
+        updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (aluno_id, turma_id)
+    )
+    """)
+    cursor.execute("""
     CREATE TABLE IF NOT EXISTS historico_cargas_horarias (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         aluno_id INTEGER NOT NULL,
@@ -604,10 +625,12 @@ def montar_matriz_historico(aluno, linhas, rendimentos_editaveis, historico_exte
         b2 = media_notas(item["b2_n1"], item["b2_n2"], item["b2_n3"], item["b2_n4"])
         b3 = media_notas(item["b3_n1"], item["b3_n2"], item["b3_n3"], item["b3_n4"])
         b4 = media_notas(item["b4_n1"], item["b4_n2"], item["b4_n3"], item["b4_n4"])
+        if any(v is None for v in (b1, b2, b3, b4)):
+            continue
         anual = media_anual([b1, b2, b3, b4])
         faltas = sum((item[f"b{i}_faltas"] or 0) for i in range(1, 5))
         adicionar(
-            item["disciplina_nome"], serie_atual, format_nota(anual),
+            item["disciplina_nome"], item["serie_historico"] if "serie_historico" in item.keys() else serie_atual, format_nota(anual),
             item["carga_horaria_historico"] or "", faltas if faltas else "",
             resultado_por_media(anual), 3
         )
@@ -1439,6 +1462,94 @@ def boletim(aluno_id):
     return render_template("boletim.html", aluno=aluno, linhas=linhas, historico_matriculas=historico_matriculas)
 
 
+def periodo_historico(conn, aluno_id):
+    # A matrícula mais recente permanece disponível mesmo após transferência.
+    periodo = conn.execute("""
+        SELECT m.id AS matricula_id, m.turma_id, m.ativa, m.data_inicio, m.data_fim,
+               t.ano_letivo, t.serie, t.nome AS turma_nome, t.turno
+        FROM matriculas m JOIN turmas t ON t.id = m.turma_id
+        WHERE m.aluno_id = ?
+        ORDER BY t.ano_letivo DESC, m.ativa DESC, m.id DESC LIMIT 1
+    """, (aluno_id,)).fetchone()
+    if not periodo:
+        return None, [], ""
+    turma_id = periodo["turma_id"]
+    rows = conn.execute("""
+        SELECT d.id AS disciplina_id, d.nome AS disciplina_nome,
+               b.*, n.b1 AS manual1, n.b2 AS manual2, n.b3 AS manual3, n.b4 AS manual4,
+               h.carga_horaria
+        FROM disciplinas d
+        LEFT JOIN boletim_itens b ON b.disciplina_id = d.id AND b.aluno_id = ? AND b.turma_id = ?
+        LEFT JOIN historico_periodo_notas n ON n.disciplina_id = d.id AND n.aluno_id = ? AND n.turma_id = ?
+        LEFT JOIN historico_cargas_horarias h ON h.disciplina_id = d.id AND h.aluno_id = ? AND h.turma_id = ?
+        WHERE d.id IN (SELECT disciplina_id FROM turma_disciplinas WHERE turma_id = ?)
+           OR b.id IS NOT NULL OR n.disciplina_id IS NOT NULL OR h.disciplina_id IS NOT NULL
+        ORDER BY d.nome
+    """, (aluno_id, turma_id, aluno_id, turma_id, aluno_id, turma_id, turma_id)).fetchall()
+    itens = []
+    for row in rows:
+        diario = [media_notas(*(row[f"b{i}_n{j}"] for j in range(1, 5))) for i in range(1, 5)]
+        manual = [row[f"manual{i}"] for i in range(1, 5)]
+        efetivas = [m if m is not None else d for m, d in zip(manual, diario)]
+        itens.append(dict(disciplina_id=row["disciplina_id"], disciplina_nome=row["disciplina_nome"],
+                          diario=[format_nota(v) for v in diario],
+                          manual=[format_nota(v) for v in manual],
+                          medias=[format_nota(v) for v in efetivas],
+                          carga_horaria=row["carga_horaria"] or ""))
+    total = conn.execute("SELECT carga_horaria FROM historico_periodo_total WHERE aluno_id=? AND turma_id=?",
+                         (aluno_id, turma_id)).fetchone()
+    return periodo, itens, (total["carga_horaria"] or "") if total else ""
+
+
+@app.route("/historico-transferencia/<int:aluno_id>/periodo", methods=["POST"])
+@login_required
+def historico_periodo_salvar(aluno_id):
+    conn = get_connection()
+    periodo, itens, _ = periodo_historico(conn, aluno_id)
+    if not periodo or str(periodo["turma_id"]) != request.form.get("periodo_turma_id"):
+        flash("A matrícula de referência mudou ou não existe. Revise o período.")
+        return redirect(url_for("historico_transferencia_editar", aluno_id=aluno_id))
+    turma_id = periodo["turma_id"]
+    dados = []
+    try:
+        for item in itens:
+            did = item["disciplina_id"]
+            notas = []
+            for i in range(1, 5):
+                valor = request.form.get(f"periodo_{did}_b{i}", "").strip().replace(",", ".")
+                nota = float(valor) if valor else None
+                if nota is not None and not (0 <= nota <= 10):
+                    raise ValueError("nota fora da faixa")
+                notas.append(nota)
+            carga = request.form.get(f"periodo_{did}_ch", "").strip()
+            dados.append((did, notas, carga))
+        total = request.form.get("periodo_total", "").strip()
+    except ValueError:
+        flash("Informe notas numéricas entre 0 e 10 ou deixe o campo vazio para usar o diário.")
+        return redirect(url_for("historico_transferencia_editar", aluno_id=aluno_id, _anchor="ano-em-curso"))
+    for did, notas, carga in dados:
+        conn.execute("""
+            INSERT INTO historico_periodo_notas (aluno_id,turma_id,disciplina_id,b1,b2,b3,b4,updated_by)
+            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(aluno_id,turma_id,disciplina_id) DO UPDATE SET
+            b1=excluded.b1,b2=excluded.b2,b3=excluded.b3,b4=excluded.b4,
+            updated_by=excluded.updated_by,updated_at=CURRENT_TIMESTAMP
+        """, (aluno_id,turma_id,did,*notas,session.get("username")))
+        conn.execute("""
+            INSERT INTO historico_cargas_horarias (aluno_id,turma_id,disciplina_id,carga_horaria,updated_by)
+            VALUES (?,?,?,?,?) ON CONFLICT(aluno_id,turma_id,disciplina_id) DO UPDATE SET
+            carga_horaria=excluded.carga_horaria,updated_by=excluded.updated_by,updated_at=CURRENT_TIMESTAMP
+        """, (aluno_id,turma_id,did,carga,session.get("username")))
+    conn.execute("""
+        INSERT INTO historico_periodo_total (aluno_id,turma_id,carga_horaria,updated_by)
+        VALUES (?,?,?,?) ON CONFLICT(aluno_id,turma_id) DO UPDATE SET
+        carga_horaria=excluded.carga_horaria,updated_by=excluded.updated_by,updated_at=CURRENT_TIMESTAMP
+    """, (aluno_id,turma_id,total,session.get("username")))
+    conn.commit()
+    log_action("EDITAR_HISTORICO_PERIODO", "historico_periodo_notas", aluno_id, "Notas bimestrais e carga horária de transferência")
+    flash("Ano de referência salvo. O diário original não foi alterado.")
+    return redirect(url_for("historico_transferencia", aluno_id=aluno_id))
+
+
 @app.route("/historico-transferencia/<int:aluno_id>")
 @login_required
 def historico_transferencia(aluno_id):
@@ -1449,21 +1560,19 @@ def historico_transferencia(aluno_id):
         flash("Aluno não encontrado.")
         return redirect(url_for("alunos"))
 
-    linhas = conn.execute(
-        """
-        SELECT boletim_itens.*, disciplinas.nome AS disciplina_nome,
-               historico_cargas_horarias.carga_horaria AS carga_horaria_historico
-        FROM boletim_itens
-        INNER JOIN disciplinas ON disciplinas.id = boletim_itens.disciplina_id
-        LEFT JOIN historico_cargas_horarias
-          ON historico_cargas_horarias.aluno_id = boletim_itens.aluno_id
-         AND historico_cargas_horarias.turma_id = boletim_itens.turma_id
-         AND historico_cargas_horarias.disciplina_id = boletim_itens.disciplina_id
-        WHERE boletim_itens.aluno_id = ? AND boletim_itens.turma_id = ?
-        ORDER BY disciplinas.nome ASC
-        """,
-        (aluno_id, aluno["turma_id"]),
-    ).fetchall() if aluno["turma_id"] else []
+    periodo, current_rows, periodo_total = periodo_historico(conn, aluno_id)
+    # O ano de referência tem apenas médias bimestrais; os anteriores completos
+    # continuam na matriz anual, usando a série da matrícula correspondente.
+    linhas = conn.execute("""
+        SELECT b.*, d.nome AS disciplina_nome, h.carga_horaria AS carga_horaria_historico,
+               t.serie AS serie_historico
+        FROM boletim_itens b JOIN disciplinas d ON d.id=b.disciplina_id
+        JOIN turmas t ON t.id=b.turma_id
+        LEFT JOIN historico_cargas_horarias h ON h.aluno_id=b.aluno_id
+          AND h.turma_id=b.turma_id AND h.disciplina_id=b.disciplina_id
+        WHERE b.aluno_id=? AND t.ano_letivo < ?
+        ORDER BY t.ano_letivo, b.turma_id, d.nome
+    """, (aluno_id, periodo["ano_letivo"])).fetchall() if periodo else []
 
     historico_matriculas = conn.execute(
         """
@@ -1532,6 +1641,7 @@ def historico_transferencia(aluno_id):
         rendimentos_editaveis=rendimentos_editaveis, registros_editaveis=registros_editaveis,
         registros_complementares=registros_complementares, educacao_fisica=educacao_fisica,
         matriz_historico=matriz_historico, series_historico=series_historico,
+        periodo=periodo, current_rows=current_rows, periodo_total=periodo_total,
     )
 
 
@@ -1693,22 +1803,7 @@ def historico_transferencia_editar(aluno_id):
     rendimentos = conn.execute("SELECT * FROM historico_rendimentos_editaveis WHERE aluno_id = ? ORDER BY ordem, id", (aluno_id,)).fetchall()
     registros = conn.execute("SELECT * FROM historico_registros_editaveis WHERE aluno_id = ? ORDER BY ordem, id", (aluno_id,)).fetchall()
     educacao_fisica = conn.execute("SELECT * FROM historico_educacao_fisica WHERE aluno_id = ? ORDER BY ordem, id", (aluno_id,)).fetchall()
-    current_rows = []
-    if aluno["turma_id"]:
-        current_rows = conn.execute(
-            """
-            SELECT boletim_itens.disciplina_id, disciplinas.nome AS disciplina_nome,
-                   historico_cargas_horarias.carga_horaria
-            FROM boletim_itens
-            INNER JOIN disciplinas ON disciplinas.id = boletim_itens.disciplina_id
-            LEFT JOIN historico_cargas_horarias
-              ON historico_cargas_horarias.aluno_id = boletim_itens.aluno_id
-             AND historico_cargas_horarias.turma_id = boletim_itens.turma_id
-             AND historico_cargas_horarias.disciplina_id = boletim_itens.disciplina_id
-            WHERE boletim_itens.aluno_id = ? AND boletim_itens.turma_id = ?
-            ORDER BY disciplinas.nome
-            """, (aluno_id, aluno["turma_id"])
-        ).fetchall()
+    periodo, current_rows, periodo_total = periodo_historico(conn, aluno_id)
     # Matriz editável dos anos anteriores. O ano atual continua protegido pelo diário.
     matriz_manual = {}
     disciplinas_manuais = set()
@@ -1729,6 +1824,7 @@ def historico_transferencia_editar(aluno_id):
     return render_template(
         "historico_editar.html", aluno=aluno, documento=documento, rendimentos=rendimentos,
         registros=registros, educacao_fisica=educacao_fisica, current_rows=current_rows,
+        periodo=periodo, periodo_total=periodo_total,
         disciplinas_manuais=sorted(disciplinas_manuais, key=str.casefold), matriz_manual=matriz_manual,
         registros_por_serie=registros_por_serie, series_historico=[{"indice": i, "label": f"{i}º Ano"} for i in range(1, 10)]
     )
