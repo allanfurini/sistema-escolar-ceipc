@@ -7,7 +7,7 @@
 @page{size:A4 landscape;margin:9mm}
 html,body{background:white!important;margin:0!important;padding:0!important}
 .container{width:100%!important;max-width:none!important;margin:0!important;padding:0!important}
-.hist-sheet{width:100%;max-width:none;border:0;margin:0;padding:0;min-height:190mm;break-after:page;page-break-after:always}
+.hist-sheet{width:100%;max-width:none;border:0;margin:0;padding:0;min-height:189mm;break-after:page;page-break-after:always}
 .hist-sheet:last-child{break-after:auto;page-break-after:auto}
 .hist-title{font-size:15pt}.hist-subtitle{font-size:12pt;margin-bottom:3mm}.hist-page-label{font-size:8pt}
 .hist-logo-row img{max-width:15mm;max-height:15mm}
@@ -20,7 +20,7 @@ html,body{background:white!important;margin:0!important;padding:0!important}
 .hist-note-box,.hist-cert{font-size:9.5pt;padding:2mm;min-height:0;line-height:1.25}
 .hist-two{gap:3mm}.hist-sign{margin-top:7mm;gap:6mm}.hist-sign div{font-size:8.5pt}
 .hist-stamp{font-size:9pt;min-height:12mm}.hist-legend{font-size:8pt;margin-top:2mm}
-.hist-front .records-table td{height:4.8mm}
+.hist-front .records-table td{height:5.4mm}.hist-grid div{box-sizing:border-box}.hist-front .hist-table td,.hist-front .hist-table th{padding:.9mm .7mm}.hist-front .records-table th,.hist-front .records-table td{font-size:9pt}
 .hist-section{break-after:avoid;page-break-after:avoid}
 .hist-cert,.hist-stamp,.hist-sign{break-inside:avoid;page-break-inside:avoid}
 }
@@ -45,7 +45,7 @@ html,body{background:white!important;margin:0!important;padding:0!important}
 <div class="hist-section">Registros complementares</div>
 <table class="hist-table records-table"><thead><tr><th>Ciclo/Segmento/Série</th><th>Ano</th><th>Unidade escolar</th><th>Município</th><th>UF</th><th>Observações</th></tr></thead><tbody>
 {% for item in registros_complementares %}<tr><td>{{ item.ciclo_serie }}</td><td>{{ item.ano }}</td><td>{{ item.unidade_escolar }}</td><td>{{ item.municipio }}</td><td>{{ item.uf }}</td><td>{{ item.observacao }}</td></tr>{% endfor %}
-{% for _ in range(9 - registros_complementares|length) %}<tr><td>&nbsp;</td><td></td><td></td><td></td><td></td><td></td></tr>{% endfor %}
+{% if not registros_complementares %}<tr><td colspan="6">Nenhum registro complementar.</td></tr>{% endif %}
 </tbody></table>
 </section>
 <section class="hist-sheet"><div class="hist-page-label">VERSO</div><div class="hist-title">Ano em curso, registros e certificação</div><div class="hist-section">Ano em curso / período de transferência — rendimento bimestral</div>
